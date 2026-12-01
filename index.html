@@ -619,6 +619,7 @@ input{font:inherit;color:inherit}
       <div class="as-title"><b>Datos de la app</b>Tus movimientos se guardan solo en este navegador.</div>
       <button class="as-btn" id="backupBtn"><span data-ico="list" data-s="20"></span>Guardar respaldo</button>
       <button class="as-btn" id="importBtn"><span data-ico="plus" data-s="20"></span>Cargar respaldo</button>
+      <button class="as-btn" id="prevBtn" hidden><span data-ico="refresh" data-s="20"></span>Recuperar datos anteriores</button>
       <button class="as-btn" id="restoreBtn"><span data-ico="refresh" data-s="20"></span>Ver datos de ejemplo</button>
       <button class="as-btn danger" id="clearBtn"><span data-ico="trash" data-s="20"></span>Limpiar todo</button>
     </div>
@@ -769,24 +770,70 @@ function normalizeState(d) {
 }
 // ?demo=1 → vista de muestra para la página de presentación: datos de ejemplo que nunca se guardan.
 const DEMO = new URLSearchParams(location.search).has('demo');
+let STORE_WAS_EMPTY = false; // true si al abrir el navegador no tenía datos (posible borrado de Safari)
 function load() {
   if (DEMO) return demoData();
   try { const n = NATIVE && normalizeState(NATIVE.state); if (n) return n; } catch (e) {}
-  try {
-    const raw = localStorage.getItem(STORE);
-    const d = raw && normalizeState(JSON.parse(raw));
+  let raw = null;
+  try { raw = localStorage.getItem(STORE); } catch (e) {}
+  STORE_WAS_EMPTY = !raw;
+  if (raw) {
+    let d = null;
+    try { d = normalizeState(JSON.parse(raw)); } catch (e) {}
     if (d) { if (NATIVE) saveData(d); return d; }
-  } catch (e) {}
+    // Hay datos que no se pudieron leer: se apartan y NUNCA se sobrescriben con un estado vacío.
+    try { localStorage.setItem(STORE + '_ilegible_' + Date.now(), raw); } catch (e) {}
+    STORE_WAS_EMPTY = true; // permite recuperar desde la copia espejo
+  }
   // En la versión web cada persona empieza en blanco; la app nativa conserva los datos demo.
   const d = NATIVE ? demoData() : { tx: [], budgets: { ...DEFAULT_BUDGETS }, widgets: [...DEFAULT_WIDGETS] };
-  saveData(d);
+  // En la web no se guarda el estado vacío al abrir: primero se revisa la copia espejo (protectData).
+  if (!raw && NATIVE) saveData(d);
   return d;
 }
+
+/* Copia espejo en IndexedDB: si el navegador vacía localStorage, se recupera de aquí al abrir. */
+const MIRROR = {
+  db: null,
+  open() {
+    if (this.db) return this.db;
+    this.db = new Promise((ok, fail) => {
+      if (!('indexedDB' in window)) return fail();
+      const r = indexedDB.open('finanzas', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('kv');
+      r.onsuccess = () => ok(r.result); r.onerror = () => fail(r.error);
+    });
+    return this.db;
+  },
+  async put(key, val) {
+    try { const db = await this.open(); db.transaction('kv', 'readwrite').objectStore('kv').put(val, key); } catch (e) {}
+  },
+  async get(key) {
+    try {
+      const db = await this.open();
+      return await new Promise(ok => { const r = db.transaction('kv').objectStore('kv').get(key); r.onsuccess = () => ok(r.result); r.onerror = () => ok(null); });
+    } catch (e) { return null; }
+  }
+};
 function saveData(d) {
   if (DEMO) return;
   const json = JSON.stringify(d);
   try { localStorage.setItem(STORE, json); } catch (e) {}
+  MIRROR.put('state', json);
   nativeMsg('finanzas', json);
+}
+/* Antes de reemplazar los datos (ejemplo, respaldo, limpiar) se guarda la versión anterior. */
+function keepPrevious() {
+  if (!state || !state.tx || !state.tx.length) return;
+  const json = JSON.stringify(state);
+  try { localStorage.setItem(STORE + '_anterior', json); } catch (e) {}
+  MIRROR.put('anterior', json);
+}
+async function previousState() {
+  let raw = null;
+  try { raw = localStorage.getItem(STORE + '_anterior'); } catch (e) {}
+  raw = raw || await MIRROR.get('anterior');
+  try { return raw && normalizeState(JSON.parse(raw)); } catch (e) { return null; }
 }
 let state = load();
 const save = () => saveData(state);
@@ -1560,6 +1607,7 @@ function importBackup(file) {
     try { d = normalizeState(JSON.parse(r.result)); } catch (e) {}
     if (!d) { toast('Ese archivo no es un respaldo de Finanzas', { red: true }); return; }
     if (state.tx.length && !confirm(`Se reemplazarán tus movimientos actuales por los ${d.tx.length} del respaldo. ¿Continuar?`)) return;
+    keepPrevious();
     state = { tx: d.tx, budgets: d.budgets, widgets: d.widgets };
     save(); ui.month = monthKey(new Date()); ui.filter = 'all'; ui.q = '';
     for (const k in MEMO) delete MEMO[k];
@@ -1621,16 +1669,26 @@ document.addEventListener('click', e => {
   if (t.closest('#confirmBtn')) return confirmAdd();
   if (t.closest('#backupBtn')) { closeAction(); exportBackup(); return; }
   if (t.closest('#importBtn')) { closeAction(); $('#importFile').value = ''; $('#importFile').click(); return; }
+  if (t.closest('#prevBtn')) {
+    previousState().then(d => {
+      if (!d) { toast('No hay datos anteriores guardados', { red: true }); return; }
+      if (state.tx.length && !confirm(`Se recuperarán ${d.tx.length} movimientos anteriores en lugar de los ${state.tx.length} actuales. ¿Continuar?`)) return;
+      keepPrevious(); state = d; save(); ui.month = monthKey(new Date()); ui.filter = 'all'; ui.q = '';
+      for (const k in MEMO) delete MEMO[k];
+      closeAction(); renderChips(); renderAll(true); toast('Datos recuperados');
+    });
+    return;
+  }
   if (t.closest('#restoreBtn')) {
-    if (state.tx.length && !confirm('Esto reemplaza tus movimientos por datos de ejemplo. ¿Continuar?\n\nSi quieres conservarlos, primero toca «Guardar respaldo».')) return;
-    state = demoData(); save(); ui.month = monthKey(new Date()); ui.filter = 'all'; ui.q = '';
+    if (state.tx.length && !confirm('Esto reemplaza tus movimientos por datos de ejemplo. ¿Continuar?\n\nPodrás recuperarlos con «Recuperar datos anteriores».')) return;
+    keepPrevious(); state = demoData(); save(); ui.month = monthKey(new Date()); ui.filter = 'all'; ui.q = '';
     $('#searchInput').value = ''; $('#searchBox').classList.remove('has');
     for (const k in MEMO) delete MEMO[k];
     closeAction(); renderChips(); renderAll(true); toast('Datos demo restaurados'); return;
   }
   if (t.closest('#clearBtn')) {
-    if (state.tx.length && !confirm('¿Borrar todos tus movimientos? No se puede deshacer.')) return;
-    state = { tx: [], budgets: { ...DEFAULT_BUDGETS }, widgets: state.widgets || [...DEFAULT_WIDGETS] }; save(); ui.month = monthKey(new Date());
+    if (state.tx.length && !confirm('¿Borrar todos tus movimientos?\n\nPodrás recuperarlos con «Recuperar datos anteriores».')) return;
+    keepPrevious(); state = { tx: [], budgets: { ...DEFAULT_BUDGETS }, widgets: state.widgets || [...DEFAULT_WIDGETS] }; save(); ui.month = monthKey(new Date());
     closeAction(); renderAll(true); toast('Todos los movimientos se eliminaron', { red: true }); return;
   }
   if (t.closest('[data-close]') || t === $('#backdrop')) return closeAll();
@@ -1776,10 +1834,10 @@ function renderWidgets() {
   $('#wEditBtn').classList.toggle('primary', ui.wEdit);
   $('#wAddBtn').hidden = !ui.wEdit;
   $('#wHint').textContent = ui.wEdit ? 'Arrastra para mover · − para quitar' : 'Mantén presionado para editar';
-  let dismissed = false; try { dismissed = localStorage.getItem('finanzas_install_x') === '1'; } catch (e) {}
+  let dismissed = false; try { dismissed = localStorage.getItem('finanzas_install_x2') === '1'; } catch (e) {}
   $('#installCard').innerHTML = (!isStandalone() && !dismissed && !DEMO) ? `<div class="card install">
       <span class="ie">📲</span>
-      <div style="flex:1"><b>Instálala en tu iPhone</b><p>En Safari toca <b style="display:inline;font-size:13px">Compartir</b> → <b style="display:inline;font-size:13px">Agregar a pantalla de inicio</b>. Se abrirá a pantalla completa y funciona sin conexión.</p></div>
+      <div style="flex:1"><b>Instálala para no perder tus datos</b><p>Desde Safari, tus datos se borran si pasan 7 días sin abrirla, y no se comparten con el ícono de la pantalla de inicio. Toca <b style="display:inline;font-size:13px">Compartir</b> → <b style="display:inline;font-size:13px">Agregar a pantalla de inicio</b> y usa siempre ese ícono.</p></div>
       <button class="ix" data-install-x aria-label="Ocultar">${icon('x', 12, 3)}</button></div>` : '';
   applyAnims(grid);
 }
@@ -1814,7 +1872,7 @@ function handleWidgetClick(e) {
   }
   if (t.closest('#wEditBtn')) { setWEdit(!ui.wEdit); return true; }
   if (t.closest('#wAddBtn')) { openGallery(); return true; }
-  if (t.closest('[data-install-x]')) { try { localStorage.setItem('finanzas_install_x', '1'); } catch (_) {} renderWidgets(); return true; }
+  if (t.closest('[data-install-x]')) { try { localStorage.setItem('finanzas_install_x2', '1'); } catch (_) {} renderWidgets(); return true; }
   if (ui.wEdit && t.closest('#wgrid .widget')) return true;
   if ((el = t.closest('[data-quick]'))) { openAdd(el.dataset.quick); return true; }
   if ((el = t.closest('[data-wnav]'))) { setTab(el.dataset.wnav); return true; }
@@ -1884,6 +1942,21 @@ hydrateIcons();
 renderChips();
 $('#device').style.setProperty('--header-h', $('#topbar').offsetHeight + 'px');
 requestAnimationFrame(() => renderAll(true));
+
+// Protección de datos: pedir almacenamiento persistente y recuperar desde la copia espejo si se vació.
+(async function protectData() {
+  if (DEMO || NATIVE) return;
+  try { if (navigator.storage && navigator.storage.persist) await navigator.storage.persist(); } catch (e) {}
+  if (await previousState()) $('#prevBtn').hidden = false;
+  const raw = await MIRROR.get('state');
+  if (!raw) { MIRROR.put('state', JSON.stringify(state)); return; }
+  if (!STORE_WAS_EMPTY) return;
+  let d = null; try { d = normalizeState(JSON.parse(raw)); } catch (e) {}
+  if (d && d.tx.length && !state.tx.length) {
+    state = d; save(); for (const k in MEMO) delete MEMO[k];
+    renderChips(); renderAll(true); toast(`Se recuperaron ${d.tx.length} movimientos`);
+  }
+})();
 
 // Puente para la app nativa (enlaces desde los widgets de iOS)
 window.FinanzasNative = {
